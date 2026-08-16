@@ -1,0 +1,83 @@
+#!/bin/bash
+
+# Wrapper around the packaged Omarchy usage updater.
+# Runs the stock collectors first, then any omarchy-agent-usage-<agent>
+# scripts living next to this file (cursor, grok, …). The janhoon.agents
+# widget invokes this path from the plugin bin/ directory.
+
+USAGE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/omarchy/agents/usage"
+USER_COLLECTOR_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+STOCK_UPDATE="${OMARCHY_PATH:-/usr/share/omarchy}/bin/omarchy-agent-usage-update"
+LOG_FILE="${XDG_CACHE_HOME:-$HOME/.cache}/omarchy/agent-usage/update.log"
+
+mkdir -p "$USAGE_DIR" "$(dirname "$LOG_FILE")"
+printf '%s wrapper pid=%s args=%s\n' "$(date -Iseconds)" "$$" "$*" >>"$LOG_FILE"
+
+flags=()
+only=()
+declare -A excluded
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  --force | --limits-only) flags+=("$1") ;;
+  --except)
+    excluded[$2]=1
+    shift
+    ;;
+  *) only+=("$1") ;;
+  esac
+  shift
+done
+
+wanted() {
+  local agent="$1"
+  [[ -n ${excluded[$agent]} ]] && return 1
+  (( ${#only[@]} == 0 )) && return 0
+  local candidate
+  for candidate in "${only[@]}"; do
+    [[ $candidate == "$agent" ]] && return 0
+  done
+  return 1
+}
+
+collect() {
+  local collector="$1" agent="$2"
+  local record tmp
+  if ! record=$("$collector" "${flags[@]}") || [[ -z $record ]] || ! jq -e . >/dev/null 2>&1 <<<"$record"; then
+    echo "omarchy-agent-usage-update: $agent collector failed" >&2
+    return 1
+  fi
+  tmp=$(mktemp "$USAGE_DIR/.$agent.XXXXXX")
+  printf '%s\n' "$record" >"$tmp"
+  chmod 600 "$tmp"
+  mv "$tmp" "$USAGE_DIR/$agent.json"
+}
+
+status=0
+stock_args=("${flags[@]}")
+for agent in "${!excluded[@]}"; do
+  stock_args+=(--except "$agent")
+done
+stock_args+=("${only[@]}")
+
+if [[ -x $STOCK_UPDATE ]]; then
+  "$STOCK_UPDATE" "${stock_args[@]}" || status=1
+else
+  echo "omarchy-agent-usage-update: stock updater missing at $STOCK_UPDATE" >&2
+  status=1
+fi
+
+pids=()
+for collector in "$USER_COLLECTOR_DIR"/omarchy-agent-usage-*; do
+  [[ -x $collector ]] || continue
+  agent="${collector##*/omarchy-agent-usage-}"
+  [[ $agent == "update" ]] && continue
+  wanted "$agent" || continue
+  collect "$collector" "$agent" &
+  pids+=($!)
+done
+
+for pid in "${pids[@]}"; do
+  wait "$pid" || status=1
+done
+exit $status
